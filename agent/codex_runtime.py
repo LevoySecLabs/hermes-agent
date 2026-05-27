@@ -335,6 +335,49 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 )
                 return agent._run_codex_create_stream_fallback(api_kwargs, client=active_client)
             raise
+        except TypeError as exc:
+            # OpenAI SDK 2.24+ crashes inside accumulate_event→parse_response()
+            # when the Codex backend sends response.completed with output=null:
+            #   for output in response.output  →  TypeError: 'NoneType' object is not iterable
+            # This fires before stream.get_final_response() so the existing
+            # backfill block never runs.  Recover here from collected events.
+            if "'NoneType' object is not iterable" not in str(exc):
+                raise
+            logger.warning(
+                "Codex stream: SDK crashed on response.output=None (attempt %s/%s); "
+                "backfilling from streamed events. %s streamed_chars=%d collected_items=%d",
+                attempt + 1, max_stream_retries + 1,
+                agent._client_log_context(),
+                sum(len(p) for p in agent._codex_streamed_text_parts),
+                len(collected_output_items),
+            )
+            if collected_output_items:
+                return SimpleNamespace(
+                    status="completed",
+                    output=list(collected_output_items),
+                    error=None,
+                    incomplete_details=None,
+                    usage=None,
+                )
+            if agent._codex_streamed_text_parts and not has_tool_calls:
+                assembled = "".join(agent._codex_streamed_text_parts)
+                return SimpleNamespace(
+                    status="completed",
+                    output=[SimpleNamespace(
+                        type="message", role="assistant", status="completed",
+                        content=[SimpleNamespace(type="output_text", text=assembled)],
+                    )],
+                    error=None,
+                    incomplete_details=None,
+                    usage=None,
+                )
+            if attempt < max_stream_retries:
+                continue
+            logger.warning(
+                "Codex stream: no backfill data; falling back to create(stream=True). %s",
+                agent._client_log_context(),
+            )
+            return agent._run_codex_create_stream_fallback(api_kwargs, client=active_client)
 
 
 
